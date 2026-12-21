@@ -223,9 +223,64 @@ def _extract_array(src: str, varname: str):
     return None
 
 
+def _read_json(path):
+    """data/*.json 하나를 읽는다(없거나 깨졌으면 None)."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _slim_manifest(src: str):
+    """index.html 의 `var MAN = [...]` — 경량화 뒤 data/*.json 을 어떻게 묶는지 적어 둔 표."""
+    m = re.search(r"var\s+MAN\s*=\s*(\[.*?\]);", src, re.S)
+    if not m:
+        return None
+    try:
+        man = json.loads(m.group(1))
+    except Exception:
+        return None
+    return man if isinstance(man, list) and man else None
+
+
+def _load_slim(repo: Path, src: str) -> dict:
+    """`__SLIM__` 지연 로딩 사이트: MAN 대로 data/*.json 을 조립해 브라우저와 같은 DATA·BUS 를 만든다."""
+    man = _slim_manifest(src)
+    if not man:
+        return {}
+    out = {}
+    for g in man:
+        if not isinstance(g, dict) or not isinstance(g.get("name"), str):
+            continue
+        files = [f for f in (g.get("files") or []) if isinstance(f, list) and len(f) == 2]
+        if not files:
+            continue
+        parts = {}
+        for part, rel in files:
+            v = _read_json(repo / str(rel))
+            if v is not None:
+                parts[str(part)] = v
+        if not parts:
+            continue
+        if len(files) == 1:
+            out[g["name"]] = parts.get(str(files[0][0]))
+        else:
+            # 파일 하나가 비어 있어도 브라우저처럼 자리는 남긴다
+            out[g["name"]] = {str(f[0]): parts.get(str(f[0]), []) for f in files}
+    return out
+
+
 def load_data(repo: Path) -> dict:
     src = (repo / "index.html").read_text(encoding="utf-8")
-    data = _extract_object(src)
+    # 2026-12-21 경량화: index.html 은 `const DATA = __SLIM__.data.DATA;` /
+    # `const BUS = __SLIM__.data.BUS;` 만 두고, 실제 자료는 data/*.json 으로 빠졌다.
+    # 이때는 MAN 대로 파일을 직접 읽어 브라우저와 같은 DATA·BUS 를 만든다.
+    slim_mode = re.search(r"const\s+DATA\s*=\s*__SLIM__", src) is not None
+    slim = _load_slim(repo, src) if slim_mode else {}
+    if slim_mode:
+        data = dict(slim.get("DATA") or {})
+    else:
+        data = _extract_object(src)
     # 병의원 데이터가 별도 파일로 분리된 사이트(iksan, jeongeup 등) 병합
     for m in re.finditer(r'<script src="([^"]*data-[^"]+\.js)"', src):
         f = repo / m.group(1)
@@ -250,16 +305,20 @@ def load_data(repo: Path) -> dict:
         tr = _extract_array(src, "TERM_ROUTES")
         if tr:
             bus["TERM_ROUTES"] = tr
-        if "const BUS = " in src:
+        if slim_mode:
+            bobj = slim.get("BUS") if isinstance(slim.get("BUS"), dict) else None
+        elif "const BUS = " in src:
             bobj = _extract_object(src, "const BUS")
-            if isinstance(bobj, dict) and bobj.get("city"):
-                bus["city"] = bobj["city"]
-                m = re.search(r"const B_NOTE_CITY\s*=\s*(\"(?:[^\"\\\\]|\\\\.)*\")", src)
-                if m:
-                    try:
-                        bus["note"] = json.loads(m.group(1))
-                    except Exception:
-                        pass
+        else:
+            bobj = None
+        if isinstance(bobj, dict) and bobj.get("city"):
+            bus["city"] = bobj["city"]
+            m = re.search(r"const B_NOTE_CITY\s*=\s*(\"(?:[^\"\\\\]|\\\\.)*\")", src)
+            if m:
+                try:
+                    bus["note"] = json.loads(m.group(1))
+                except Exception:
+                    pass
         if bus:
             data["bus"] = bus
     return data
